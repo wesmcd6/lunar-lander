@@ -1,0 +1,1164 @@
+<!DOCTYPE html>
+<html lang="en" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="google" content="notranslate">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Lunar Lander</title>
+<style>
+  :root{ --void:#04060a; --phos:#9dff9a; --amber:#ffb547; }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;
+    -webkit-user-select:none;-moz-user-select:none;-ms-user-select:none;user-select:none;
+    -webkit-touch-callout:none;-webkit-user-drag:none}
+  html,body{height:100%;margin:0;background:var(--void);overflow:hidden;
+    overscroll-behavior:none;touch-action:none;color:var(--phos)}
+  canvas{display:block;width:100%;height:100%;touch-action:none;
+    background:radial-gradient(120% 90% at 50% 45%, #0a1410 0%, #04060a 62%, #000 100%)}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* ============================================================
+   LUNAR LANDER — vector arcade reconstruction
+   Controls are rendered on the canvas: no DOM text = no OS
+   selection, callout, or translate popups on touch devices.
+   ============================================================ */
+
+const cvs = document.getElementById('c');
+const ctx = cvs.getContext('2d', { alpha:false });
+const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* ---------- world constants (feet, seconds) ---------- */
+const WORLD_W   = 9000;
+const SEGS      = 300;
+const SEG_W     = WORLD_W / SEGS;
+const VIEW_W    = 1500;
+const G_MOON    = 5.31;
+const MAX_THRUST= 16.5;
+const ROT_RATE  = 1.25;
+const BURN_RATE = 31;
+const ABORT_MULT= 3.0;
+
+/* two-stage magnification: approach, then terminal */
+const ZOOM_ALT_1 = 260, ZOOM_1 = 4;    // approach
+const ZOOM_ALT_2 = 70,  ZOOM_2 = 11;   // terminal — for judging descent rate
+
+/* vy = hard limit (beyond this the gear fails).
+   tLo..tHi = target touchdown band. Below tLo you are hovering:
+   safe, but wasteful and drift-prone, and it scores less.        */
+const DIFF = [
+  { name:'TRAINING', g:0.62, fuel:900, vy:16, vx:9,  ang:14, tLo:4.0, tHi:10.0 },
+  { name:'CADET',    g:1.00, fuel:750, vy:12, vx:6,  ang:10, tLo:3.5, tHi:7.5  },
+  { name:'PRIME',    g:1.28, fuel:600, vy:9,  vx:4.5,ang:8,  tLo:3.0, tHi:6.0  },
+  { name:'COMMAND',  g:1.55, fuel:500, vy:7,  vx:3.5,ang:6,  tLo:2.5, tHi:4.5  },
+];
+
+/* ---------- lander geometry (feet, origin at body center, +y up) ---------- */
+const HULL = [
+  [[-7,0],[-5,6],[5,6],[7,0],[5,-4],[-5,-4],[-7,0]],
+  [[-4,6],[-3,11],[3,11],[4,6]],
+  [[-2.5,-4],[-3.5,-8],[3.5,-8],[2.5,-4]],
+  [[-5,-4],[-9,-12]], [[5,-4],[9,-12]],
+  [[-11.5,-12],[-6.5,-12]], [[6.5,-12],[11.5,-12]],
+];
+const FEET  = [[-9,-12],[9,-12]];
+const SHELL = [[-7,0],[-5,6],[5,6],[7,0],[5,-4],[-5,-4],[-3,11],[3,11],[-3.5,-8],[3.5,-8]];
+
+/* ---------- state ---------- */
+let terrain = [], padMult = [], pads = [];
+let ship, cam, particles = [], flashes = [];
+let state = 'title';
+let diff = 1, score = 0, fuel = 0, missionT = 0, nextBonus = 1000;
+let holdTimer = 0, shake = 0, lastLanding = null, tapeSpan = 0;
+let cw = 0, ch = 0, dpr = 1;
+let showTouch = matchMedia('(pointer:coarse)').matches;
+
+const keys = Object.create(null);
+const touch = { l:false, r:false, t:false };
+
+for (const ev of ['contextmenu','selectstart','dragstart']) addEventListener(ev, e => e.preventDefault());
+document.addEventListener('gesturestart', e => e.preventDefault());
+addEventListener('dblclick', e => e.preventDefault());
+
+/* ============================================================
+   terrain
+   ============================================================ */
+function generateTerrain(){
+  const h = new Array(SEGS + 1).fill(0);
+  const N = 256, g = new Float64Array(N + 1);
+  g[0] = 260; g[N] = 260;
+  for (let step = N; step > 1; step >>= 1){
+    const amp = step * 1.05;
+    for (let i = step >> 1; i < N; i += step)
+      g[i] = (g[i - (step>>1)] + g[i + (step>>1)]) / 2 + (Math.random()*2 - 1) * amp;
+  }
+  for (let i = 0; i <= SEGS; i++){
+    const t = i / SEGS * N, a = Math.floor(t), b = Math.min(N, a + 1), f = t - a;
+    h[i] = Math.max(90, Math.min(560, g[a] + (g[b] - g[a]) * f));
+  }
+  h[SEGS] = h[0];
+
+  padMult = new Array(SEGS).fill(0);
+  const specs = [ {w:6,m:2}, {w:5,m:3}, {w:4,m:4}, {w:3,m:5}, {w:5,m:2}, {w:4,m:3} ];
+  const used = [];
+  for (const s of specs){
+    for (let tries = 0; tries < 60; tries++){
+      const i = 4 + Math.floor(Math.random() * (SEGS - s.w - 8));
+      if (used.some(u => i < u.e + 6 && i + s.w + 6 > u.s)) continue;
+      let y = 0;
+      for (let k = i; k <= i + s.w; k++) y += h[k];
+      y = Math.round(y / (s.w + 1));
+      for (let k = i; k <= i + s.w; k++) h[k] = y;
+      for (let k = i; k <  i + s.w; k++) padMult[k] = s.m;
+      used.push({ s:i, e:i + s.w });
+      break;
+    }
+  }
+  terrain = h;
+
+  // pad table for the approach director
+  pads = [];
+  for (let i = 0; i < SEGS; i++){
+    if (!padMult[i]) continue;
+    let j = i;
+    while (j < SEGS && padMult[j] === padMult[i]) j++;
+    pads.push({ x0: i * SEG_W, x1: j * SEG_W, center: (i + j) / 2 * SEG_W,
+                mult: padMult[i], y: terrain[i] });
+    i = j - 1;
+  }
+}
+const signedWrap = d => ((d % WORLD_W) + WORLD_W * 1.5) % WORLD_W - WORLD_W / 2;
+const terrainAngle = x => Math.atan2(groundY(x + 15) - groundY(x - 15), 30);
+const wrapX = x => ((x % WORLD_W) + WORLD_W) % WORLD_W;
+function groundY(x){
+  const wx = wrapX(x), i = Math.floor(wx / SEG_W), f = (wx - i * SEG_W) / SEG_W;
+  const a = terrain[i], b = terrain[(i + 1) % (SEGS + 1)] ?? terrain[0];
+  return a + (b - a) * f;
+}
+const padAt = x => padMult[Math.floor(wrapX(x) / SEG_W) % SEGS];
+
+/* ============================================================
+   lifecycle
+   ============================================================ */
+function newShip(){
+  const x = Math.random() * WORLD_W;
+  ship = { x, y: groundY(x) + 500,
+    vx: (Math.random() < .5 ? -1 : 1) * (14 + Math.random() * 12),
+    vy: -6 - Math.random() * 5,
+    a: 0, thr: 0, alive: true };
+  cam = { x: ship.x, y: 500, z: 1 };
+  particles.length = 0;
+}
+function newRound(){ generateTerrain(); lockPad = null; tapeSpan = 0; newShip(); state = 'flying'; }
+function startGame(d){
+  diff = d; score = 0; fuel = DIFF[d].fuel; missionT = 0; nextBonus = 1000;
+  lastLanding = null; flashes.length = 0;
+  newRound(); sfx.beep(660, .08);
+}
+
+/* ============================================================
+   input — keyboard
+   ============================================================ */
+addEventListener('keydown', e => {
+  if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space'].includes(e.code)) e.preventDefault();
+  if (e.repeat) return;
+  keys[e.code] = true;
+  sfx.unlock();
+  if (state === 'briefing'){
+    const { top, bot } = briefMetrics(), page = (bot - top) * 0.85;
+    if (e.code === 'ArrowDown' || e.code === 'PageDown' || e.code === 'Space') briefScroll += page * (e.code === 'ArrowDown' ? .28 : 1);
+    if (e.code === 'ArrowUp'   || e.code === 'PageUp')   briefScroll -= page * (e.code === 'ArrowUp' ? .28 : 1);
+    if (e.code === 'Home') briefScroll = 0;
+    if (e.code === 'End')  briefScroll = briefMaxScroll();
+    briefScroll = Math.max(0, Math.min(briefMaxScroll(), briefScroll));
+    if (['Escape','KeyH','KeyB','Enter'].includes(e.code)) closeBrief();
+    return;
+  }
+  if (e.code === 'KeyH' || e.code === 'Slash'){ openBrief(); return; }
+  if (state === 'title'){
+    if (e.code === 'Digit1') startGame(0);
+    if (e.code === 'Digit2') startGame(1);
+    if (e.code === 'Digit3') startGame(2);
+    if (e.code === 'Digit4') startGame(3);
+    if (e.code === 'Enter' || e.code === 'Space') startGame(1);
+  } else if (state === 'gameover'){
+    if (e.code === 'KeyR' || e.code === 'Enter' || e.code === 'Space') state = 'title';
+  }
+  if (e.code === 'KeyM') sfx.toggle();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false;
+  ptr.clear(); touch.l = touch.r = touch.t = false; });
+
+/* ============================================================
+   input — on-canvas touch controls
+   ============================================================ */
+function ctrlLayout(){
+  const h  = Math.max(64, Math.min(104, ch * 0.15));
+  const gp = Math.max(8, cw * 0.014);
+  const bottom = ch - gp;
+  const y = bottom - h;
+  const usable = cw - gp * 4;
+  const wS = usable * 0.28, wC = usable * 0.44;
+  return { h, y,
+    l: { x: gp,                     w: wS },
+    t: { x: gp * 2 + wS,            w: wC },
+    r: { x: gp * 3 + wS + wC,       w: wS } };
+}
+const controlsVisible = () => showTouch && (state === 'flying' || state === 'landed' || state === 'crashed');
+const BRIEF_KEY_HINT = 'H — BRIEFING';
+function hitZone(px, py){
+  if (!controlsVisible()) return null;
+  const L = ctrlLayout();
+  if (py < L.y || py > L.y + L.h) return null;
+  for (const k of ['l','t','r'])
+    if (px >= L[k].x && px <= L[k].x + L[k].w) return k;
+  return null;
+}
+const ptr = new Map();
+function applyTouch(){
+  const z = new Set(ptr.values());
+  touch.l = z.has('l'); touch.r = z.has('r'); touch.t = z.has('t');
+}
+function localPt(e){
+  const r = cvs.getBoundingClientRect();
+  return [e.clientX - r.left, e.clientY - r.top];
+}
+cvs.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (e.pointerType !== 'mouse') showTouch = true;
+  sfx.unlock();
+  try { cvs.setPointerCapture(e.pointerId); } catch (_) {}
+  const [x, y] = localPt(e);
+
+  if (state === 'briefing'){
+    if (inRect(x, y, backRect())) closeBrief();
+    else drag = { id: e.pointerId, y0: y, s0: briefScroll };
+    return;
+  }
+  if (state === 'title'){
+    if (inRect(x, y, briefRect())) openBrief(); else startGame(1);
+    return;
+  }
+  if (state === 'gameover'){ state = 'title'; return; }
+
+  const z = hitZone(x, y);
+  ptr.set(e.pointerId, z);
+  applyTouch();
+});
+cvs.addEventListener('pointermove', e => {
+  if (drag && drag.id === e.pointerId){
+    e.preventDefault();
+    const [, y] = localPt(e);
+    briefScroll = Math.max(0, Math.min(briefMaxScroll(), drag.s0 - (y - drag.y0)));
+    return;
+  }
+  if (!ptr.has(e.pointerId)) return;
+  e.preventDefault();
+  const [x, y] = localPt(e);
+  ptr.set(e.pointerId, hitZone(x, y));
+  applyTouch();
+});
+for (const ev of ['pointerup','pointercancel','pointerout','lostpointercapture'])
+  cvs.addEventListener(ev, e => {
+    if (drag && drag.id === e.pointerId) drag = null;
+    if (ptr.delete(e.pointerId)) applyTouch();
+  });
+addEventListener('wheel', e => {
+  if (state !== 'briefing') return;
+  e.preventDefault();
+  briefScroll = Math.max(0, Math.min(briefMaxScroll(), briefScroll + e.deltaY));
+}, { passive:false });
+for (const ev of ['touchstart','touchmove','touchend'])
+  cvs.addEventListener(ev, e => e.preventDefault(), { passive:false });
+
+/* ============================================================
+   physics
+   ============================================================ */
+function rot(p, a){
+  const c = Math.cos(a), s = Math.sin(a);
+  return [p[0]*c - p[1]*s, p[0]*s + p[1]*c];
+}
+function altitude(){
+  const f = rot(FEET[0], ship.a), g = rot(FEET[1], ship.a);
+  return Math.min(ship.y + f[1], ship.y + g[1]) - groundY(ship.x);
+}
+/* ============================================================
+   approach director — one dot fusing pad intercept, sink rate,
+   and surface-relative attitude
+   ============================================================ */
+let lockPad = null;
+function targetPad(){
+  let best = null, bd = Infinity;
+  for (const p of pads){
+    const d = Math.abs(signedWrap(p.center - ship.x));
+    if (d < bd){ bd = d; best = p; }
+  }
+  // hold the selection unless something is clearly better, so the needle
+  // does not reverse every time you drift past the midpoint between pads
+  if (lockPad && pads.includes(lockPad)){
+    const dl = Math.abs(signedWrap(lockPad.center - ship.x));
+    if (dl < bd * 1.5) return lockPad;
+  }
+  lockPad = best;
+  return best;
+}
+function guidance(){
+  const D = DIFF[diff], p = targetPad();
+  if (!p) return null;
+  const dx  = signedWrap(p.center - ship.x);        // + : pad lies to the right
+  const alt = Math.max(0, altitude());
+  const A_LAT = 2.2;                                // lateral accel the plan plans around
+  const half = (p.x1 - p.x0) / 2;
+
+  // Lateral command: close on the pad at a rate that can still be nulled,
+  // arriving overhead with zero drift.
+  const vmax = Math.min(55, 8 + alt * 0.35);
+  let vxCmd = Math.sign(dx) * Math.min(vmax, Math.sqrt(2 * A_LAT * Math.abs(dx)));
+  if (Math.abs(dx) < 4) vxCmd = 0;
+  // Tolerance widens with the size of the command: loose while translating,
+  // exactly the drift limit once the command is zero over the pad.
+  const sScaleX = D.vx + 0.5 * Math.abs(vxCmd);
+  const ex = (ship.vx - vxCmd) / sScaleX;
+
+  // Vertical command, from two constraints:
+  //   arrestCap - the fastest sink you could still arrest by flare height,
+  //               given the thrust left over after holding against gravity
+  //   latCap    - do not reach the surface before the lateral solution is done
+  // High up this commands a brisk descent (cheap - gravity does the work) and
+  // collapses into the target band during the flare.
+  const aDec = Math.max(1.5, MAX_THRUST * 0.8 - G_MOON * D.g);
+  const FLARE = 18;
+  const bandMid = (D.tLo + D.tHi) / 2;
+  // Riding a fixed fraction of the arrest limit is the cheap profile: fall
+  // nearly free while high, spend fuel braking only near the surface. The
+  // 0.6 margin is the pilot's slack for reacting late.
+  const arrestCap = Math.sqrt(2 * aDec * Math.max(0, alt - FLARE)) + bandMid;
+  const tLat = 2 * Math.sqrt(Math.abs(dx) / A_LAT) + Math.abs(ship.vx - vxCmd) / A_LAT;
+  let sinkCmd = Math.max(bandMid, Math.min(60, arrestCap * 0.6));
+  // hold the descent back only while the lateral solution genuinely needs time
+  if (tLat > 4) sinkCmd = Math.max(bandMid * .6, Math.min(sinkCmd, alt / tLat));
+  const sScaleV = D.vy * 0.5 + 0.2 * sinkCmd;
+  const r = -ship.vy;
+  let ev = (r - sinkCmd) / sScaleV;
+  const dead = 0.5 * (D.tHi - D.tLo) / sScaleV;     // dead zone = the target band
+  ev = Math.abs(ev) < dead ? 0 : ev - Math.sign(ev) * dead;
+
+  const tilt = ship.a - terrainAngle(ship.x);       // attitude relative to the surface below
+  const onPad = !!padAt(ship.x);
+  const good = onPad && Math.abs(ex) <= .35 && ev === 0 &&
+               Math.abs(tilt) <= D.ang * Math.PI / 180 * .6;
+  return { p, dx, ex, ev, tilt, onPad, good, sinkCmd, vxCmd };
+}
+
+function targetZoom(){
+  if (state === 'crashed') return 1;
+  const alt = altitude();
+  if (alt < ZOOM_ALT_2) return ZOOM_2;
+  if (alt < ZOOM_ALT_1) return ZOOM_1;
+  return 1;
+}
+
+function update(dt){
+  if (state === 'title' || state === 'gameover' || state === 'briefing') return;
+  const D = DIFF[diff];
+
+  if (state === 'flying'){
+    missionT += dt;
+    const rotL = keys.ArrowLeft  || keys.KeyA || touch.l;
+    const rotR = keys.ArrowRight || keys.KeyD || touch.r;
+    const thrK = keys.ArrowUp    || keys.KeyW || keys.Space || touch.t;
+    const abort = keys.KeyE;
+
+    if (rotL && !rotR) ship.a += ROT_RATE * dt;
+    if (rotR && !rotL) ship.a -= ROT_RATE * dt;
+    ship.a = Math.max(-Math.PI/2, Math.min(Math.PI/2, ship.a));
+
+    const want = abort ? 1 : (thrK ? 1 : 0);
+    const rate = want > ship.thr ? 4.5 : 6.5;
+    ship.thr += Math.max(-rate*dt, Math.min(rate*dt, want - ship.thr));
+    ship.thr = Math.max(0, Math.min(1, ship.thr));
+
+    let burn = ship.thr * BURN_RATE * (abort ? ABORT_MULT : 1) * dt;
+    if (burn > fuel) burn = fuel;
+    fuel -= burn;
+
+    const acc = (fuel > 0 ? ship.thr : 0) * MAX_THRUST;
+    ship.vx += -Math.sin(ship.a) * acc * dt;
+    ship.vy += ( Math.cos(ship.a) * acc - G_MOON * D.g) * dt;
+    ship.x = wrapX(ship.x + ship.vx * dt);
+    ship.y += ship.vy * dt;
+    if (fuel <= 0) ship.thr = 0;
+
+    checkContact(D);
+
+    if (score >= nextBonus && fuel > 0){
+      fuel += 50; nextBonus += 1000;
+      flashes.push({ t:2, msg:'BONUS FUEL' });
+      sfx.beep(880, .06); setTimeout(() => sfx.beep(1320, .06), 90);
+    }
+  } else {
+    holdTimer -= dt;
+    if (holdTimer <= 0){
+      if (fuel <= 0){ state = 'gameover'; sfx.beep(180, .5, 'sawtooth'); }
+      else newRound();
+    }
+  }
+
+  for (const p of particles){
+    p.vy -= G_MOON * DIFF[diff].g * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.a += p.spin * dt; p.life -= dt;
+  }
+  particles = particles.filter(p => p.life > 0);
+  for (const f of flashes) f.t -= dt;
+  flashes = flashes.filter(f => f.t > 0);
+
+  const tz = targetZoom();
+  cam.z += (tz - cam.z) * Math.min(1, dt * (tz > cam.z ? 3.4 : 4.6));
+  cam.x = ship.x;
+  const blend = Math.min(1, Math.max(0, (cam.z - 1) / (ZOOM_1 - 1)));
+  cam.y = 500 * (1 - blend) + (ship.y - 40) * blend;
+  if (shake > 0) shake = Math.max(0, shake - dt * 2.2);
+}
+
+function checkContact(D){
+  for (const p of SHELL){
+    const r = rot(p, ship.a);
+    if (ship.y + r[1] <= groundY(ship.x + r[0])) return crash();
+  }
+  let touched = false, allOnPad = true;
+  for (const p of FEET){
+    const r = rot(p, ship.a);
+    const fx = ship.x + r[0], fy = ship.y + r[1];
+    if (fy <= groundY(fx) + 0.6){ touched = true; if (!padAt(fx)) allOnPad = false; }
+  }
+  if (!touched) return;
+
+  const vy = -ship.vy, vx = Math.abs(ship.vx), ang = Math.abs(ship.a) * 180 / Math.PI;
+  if (!(allOnPad && vy <= D.vy && vx <= D.vx && ang <= D.ang)) return crash();
+
+  const mult = padAt(ship.x) || 1;
+  ship.a = 0; ship.vx = 0; ship.vy = 0; ship.thr = 0;
+  ship.y = groundY(ship.x) + 12;
+
+  // touchdown quality peaks inside the target band and falls off both ways
+  let q, verdict;
+  if (vy >= D.tLo && vy <= D.tHi){ q = 1;  verdict = 'NOMINAL TOUCHDOWN'; }
+  else if (vy < D.tLo)           { q = 0.45 + 0.55 * (vy / D.tLo); verdict = 'SOFT \u2014 FUEL WASTED'; }
+  else                           { q = Math.max(0.15, 1 - (vy - D.tHi) / (D.vy - D.tHi) * 0.85);
+                                   verdict = 'FIRM \u2014 WITHIN LIMIT'; }
+  const pts = Math.round(mult * (40 + q * 90));
+  score += pts;
+  lastLanding = { mult, pts, vy: vy.toFixed(1), verdict, q };
+  state = 'landed'; holdTimer = 3.2;
+  sfx.landed();
+}
+function crash(){
+  ship.alive = false; state = 'crashed'; holdTimer = 3.4;
+  if (!REDUCED) shake = 1;
+  for (const seg of HULL){
+    for (let i = 0; i < seg.length - 1; i++){
+      const ang = Math.random() * Math.PI * 2, sp = 25 + Math.random() * 95;
+      particles.push({ x: ship.x, y: ship.y, a: ship.a, spin: (Math.random()-.5) * 7,
+        vx: ship.vx * .4 + Math.cos(ang) * sp,
+        vy: ship.vy * .4 + Math.abs(Math.sin(ang)) * sp * .9,
+        p1: seg[i], p2: seg[i+1], life: 2.2 + Math.random() });
+    }
+  }
+  sfx.explode();
+}
+
+/* ============================================================
+   rendering
+   ============================================================ */
+function resize(){
+  dpr = Math.min(2, devicePixelRatio || 1);
+  cw = cvs.clientWidth; ch = cvs.clientHeight;
+  cvs.width = Math.round(cw * dpr); cvs.height = Math.round(ch * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cw, ch);
+}
+addEventListener('resize', () => { resize(); briefCache = null; });
+addEventListener('orientationchange', () => setTimeout(() => { resize(); briefCache = null; }, 120));
+
+const scale = () => (cw / VIEW_W) * cam.z;
+const sx = wx => cw/2 + (wx - cam.x) * scale();
+const sy = wy => ch/2 - (wy - cam.y) * scale();
+
+function glow(path, color, w, alpha = 1){
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = color;
+  ctx.globalAlpha = 0.10 * alpha; ctx.lineWidth = w * 5;   path();
+  ctx.globalAlpha = 0.22 * alpha; ctx.lineWidth = w * 2.4; path();
+  ctx.globalAlpha = 1.00 * alpha; ctx.lineWidth = w;       path();
+  ctx.globalAlpha = 1;
+}
+function vtext(str, x, y, size, color, align = 'left', alpha = 1){
+  ctx.save();
+  ctx.font = `${size}px "Courier New", monospace`;
+  ctx.textAlign = align; ctx.textBaseline = 'alphabetic';
+  if ('letterSpacing' in ctx) ctx.letterSpacing = `${Math.max(1, size * .12)}px`;
+  glow(() => ctx.strokeText(str, x, y), color, Math.max(.8, size * .055), alpha);
+  ctx.restore();
+}
+const C_TERRAIN = '#9dff9a', C_SHIP = '#e8fff0', C_HUD = '#9dff9a', C_WARN = '#ffb547';
+
+function drawTerrain(){
+  const s = scale(), half = (cw / 2) / s + SEG_W;
+  for (const off of [-WORLD_W, 0, WORLD_W]){
+    const lo = cam.x - half - off, hi = cam.x + half - off;
+    if (hi < 0 || lo > WORLD_W) continue;
+    const i0 = Math.max(0, Math.floor(lo / SEG_W)), i1 = Math.min(SEGS, Math.ceil(hi / SEG_W));
+    if (i1 <= i0) continue;
+    glow(() => {
+      ctx.beginPath();
+      for (let i = i0; i <= i1; i++){
+        const X = sx(i * SEG_W + off), Y = sy(terrain[i]);
+        i === i0 ? ctx.moveTo(X, Y) : ctx.lineTo(X, Y);
+      }
+      ctx.stroke();
+    }, C_TERRAIN, 1.6);
+
+    let i = i0;
+    while (i < i1){
+      const m = padMult[((i % SEGS) + SEGS) % SEGS];
+      if (m){
+        let j = i;
+        while (j < i1 && padMult[((j % SEGS) + SEGS) % SEGS] === m) j++;
+        const xa = sx(i * SEG_W + off), xb = sx(j * SEG_W + off), yp = sy(terrain[i]);
+        glow(() => {
+          ctx.beginPath();
+          ctx.moveTo(xa, yp); ctx.lineTo(xa, yp - 9);
+          ctx.moveTo(xb, yp); ctx.lineTo(xb, yp - 9);
+          ctx.stroke();
+        }, C_TERRAIN, 1.2, .8);
+        if (xb - xa > 14)
+          vtext('\u00D7' + m, (xa + xb) / 2, yp - 14,
+                Math.max(10, Math.min(26, (xb - xa) * .38)), C_TERRAIN, 'center', .95);
+        i = j;
+      } else i++;
+    }
+  }
+}
+function drawShip(){
+  if (!ship.alive) return;
+  const s = scale();
+  const put = p => { const r = rot(p, ship.a); return [sx(ship.x + r[0]), sy(ship.y + r[1])]; };
+  glow(() => {
+    ctx.beginPath();
+    for (const seg of HULL){
+      const a = put(seg[0]); ctx.moveTo(a[0], a[1]);
+      for (let i = 1; i < seg.length; i++){ const b = put(seg[i]); ctx.lineTo(b[0], b[1]); }
+    }
+    ctx.stroke();
+  }, C_SHIP, Math.max(1.1, Math.min(3.2, s * 1.6)));
+
+  if (ship.thr > 0.02 && fuel > 0){
+    const len = 6 + ship.thr * 26 * (0.78 + Math.random() * 0.44);
+    const w = 2.6 + ship.thr * 1.6;
+    const a = put([-w, -8]), b = put([0, -8 - len]), c = put([w, -8]);
+    glow(() => { ctx.beginPath(); ctx.moveTo(a[0],a[1]); ctx.lineTo(b[0],b[1]); ctx.lineTo(c[0],c[1]); ctx.stroke(); },
+      C_WARN, Math.max(1, Math.min(3, s * 1.5)), .85 + Math.random() * .15);
+  }
+}
+function drawParticles(){
+  const s = scale();
+  for (const p of particles){
+    const A = rot(p.p1, p.a), B = rot(p.p2, p.a);
+    glow(() => { ctx.beginPath(); ctx.moveTo(sx(p.x+A[0]), sy(p.y+A[1])); ctx.lineTo(sx(p.x+B[0]), sy(p.y+B[1])); ctx.stroke(); },
+      C_WARN, Math.max(1, Math.min(2.6, s * 1.2)), Math.min(1, p.life / 1.4));
+  }
+}
+const pad = (n, w) => String(Math.max(0, Math.round(n))).padStart(w, '0');
+
+/* ---------- rate-of-descent tape ---------- */
+function drawRateMeter(){
+  const D = DIFF[diff];
+  const size = Math.max(9, Math.min(13, cw / 68));
+  const x = cw - Math.max(30, cw * 0.045);
+  const top = ch * 0.30;
+  const bot = Math.min(ch * 0.74, (controlsVisible() ? ctrlLayout().y - 26 : ch * 0.74));
+  if (bot - top < 90) return;
+
+  const GC = guidance();
+  const wantDown = Math.max(D.vy * 3, (GC ? GC.sinkCmd : 0) * 1.15);
+  tapeSpan = tapeSpan ? tapeSpan + (wantDown - tapeSpan) * 0.04 : wantDown;
+  const maxDown = tapeSpan, maxUp = D.vy * 1.2;
+  const span = maxUp + maxDown;
+  const tickStep = maxDown > 26 ? 10 : (maxDown > 14 ? 5 : 2);
+  const yFor = v => top + ((maxUp - v) / span) * (bot - top);   // v = ship.vy, +up
+  const y0 = yFor(0), yLim = yFor(-D.vy), yTLo = yFor(-D.tLo), yTHi = yFor(-D.tHi);
+  const seg = (ya, yb, col, w, al) =>
+    glow(() => { ctx.beginPath(); ctx.moveTo(x, ya); ctx.lineTo(x, yb); ctx.stroke(); }, col, w, al);
+
+  // four zones, top to bottom: ascending / too slow / TARGET / firm / over limit
+  seg(top,  y0,   C_HUD,  1,   .25);   // climbing
+  seg(y0,   yTLo, C_HUD,  1.4, .40);   // safe but hovering
+  seg(yTLo, yTHi, C_HUD,  3.6, 1.0);   // target touchdown band
+  seg(yTHi, yLim, C_HUD,  1.8, .60);   // firm, still within gear limit
+  seg(yLim, bot,  C_WARN, 2.2, .80);   // gear failure
+
+  // scale ticks
+  for (let v = -Math.floor(maxDown / tickStep) * tickStep; v <= maxUp; v += tickStep){
+    const yy = yFor(v);
+    if (yy < top || yy > bot) continue;
+    const long = (v === 0);
+    glow(() => { ctx.beginPath(); ctx.moveTo(x - (long ? 10 : 5), yy); ctx.lineTo(x, yy); ctx.stroke(); },
+      C_HUD, 1, long ? .9 : .35);
+  }
+
+  // band brackets — the target window read as a window, not two numbers
+  const br = 9;
+  glow(() => {
+    ctx.beginPath();
+    ctx.moveTo(x + br, yTLo); ctx.lineTo(x + br * .45, yTLo);
+    ctx.moveTo(x + br, yTLo); ctx.lineTo(x + br, yTHi);
+    ctx.moveTo(x + br, yTHi); ctx.lineTo(x + br * .45, yTHi);
+    ctx.moveTo(x - 13, yTLo); ctx.lineTo(x, yTLo);
+    ctx.moveTo(x - 13, yTHi); ctx.lineTo(x, yTHi);
+    ctx.stroke();
+  }, C_HUD, 1.3, .95);
+  vtext(D.tLo.toFixed(1), x - 16, yTLo + size * .35, size, C_HUD, 'right', .9);
+  vtext(D.tHi.toFixed(1), x - 16, yTHi + size * .35, size, C_HUD, 'right', .9);
+  vtext('TARGET', x - 16, (yTLo + yTHi) / 2 + size * .35, size * .85, C_HUD, 'right', .55);
+
+  glow(() => { ctx.beginPath(); ctx.moveTo(x - 13, yLim); ctx.lineTo(x + 6, yLim); ctx.stroke(); }, C_WARN, 1.4, 1);
+  vtext('LIMIT ' + D.vy, x - 16, yLim + size * .35, size, C_WARN, 'right', .9);
+  vtext('0', x - 14, y0 + size * .35, size, C_HUD, 'right', .6);
+
+  // commanded sink from the approach director
+  if (GC){
+    const yc = yFor(-Math.max(0, Math.min(maxDown, GC.sinkCmd)));
+    glow(() => {
+      ctx.beginPath();
+      ctx.moveTo(x - 7, yc - 5); ctx.lineTo(x - 1, yc); ctx.lineTo(x - 7, yc + 5);
+      ctx.stroke();
+    }, C_HUD, 1.2, .75);
+  }
+
+  // needle
+  const r = -ship.vy;                                    // + = descending
+  const inBand = r >= D.tLo && r <= D.tHi;
+  const over = r > D.vy;
+  const col = over ? C_WARN : C_HUD;
+  const ny = yFor(Math.max(-maxDown, Math.min(maxUp, ship.vy)));
+  glow(() => {
+    ctx.beginPath();
+    ctx.moveTo(x + 3, ny); ctx.lineTo(x + 16, ny - 6.5); ctx.lineTo(x + 16, ny + 6.5); ctx.closePath();
+    ctx.stroke();
+  }, col, inBand ? 2.2 : 1.4, over && Math.floor(performance.now() / 180) % 2 ? .4 : (inBand ? 1 : .7));
+
+  vtext('DESCENT', x, top - size * 1.9, size, C_HUD, 'center', .7);
+  vtext('FT/SEC',  x, top - size * .7,  size * .85, C_HUD, 'center', .45);
+  vtext((r >= 0 ? '' : '+') + Math.abs(r).toFixed(1), x, bot + size * 1.9, size * 1.25, col, 'center');
+  if (inBand && state === 'flying')
+    vtext('ON TARGET', x, bot + size * 3.3, size * .9, C_HUD, 'center',
+          Math.floor(performance.now() / 400) % 2 ? .55 : 1);
+}
+
+/* ---------- on-canvas controls ---------- */
+function drawControls(){
+  const L = ctrlLayout(), r = 6;
+  const box = (k, active) => {
+    const b = L[k];
+    glow(() => {
+      ctx.beginPath();
+      ctx.moveTo(b.x + r, L.y);
+      ctx.lineTo(b.x + b.w - r, L.y);        ctx.quadraticCurveTo(b.x + b.w, L.y, b.x + b.w, L.y + r);
+      ctx.lineTo(b.x + b.w, L.y + L.h - r);  ctx.quadraticCurveTo(b.x + b.w, L.y + L.h, b.x + b.w - r, L.y + L.h);
+      ctx.lineTo(b.x + r, L.y + L.h);        ctx.quadraticCurveTo(b.x, L.y + L.h, b.x, L.y + L.h - r);
+      ctx.lineTo(b.x, L.y + r);              ctx.quadraticCurveTo(b.x, L.y, b.x + r, L.y);
+      ctx.stroke();
+    }, C_HUD, active ? 2 : 1.1, active ? 1 : .45);
+    return [b.x + b.w / 2, L.y + L.h / 2];
+  };
+  const gl = Math.min(22, L.h * 0.26);
+
+  // rotate CCW: arrow glyph drawn as vectors
+  let [cx, cy] = box('l', touch.l);
+  glow(() => { ctx.beginPath();
+    ctx.moveTo(cx + gl*.5, cy - gl*.5); ctx.lineTo(cx - gl*.5, cy); ctx.lineTo(cx + gl*.5, cy + gl*.5);
+    ctx.stroke(); }, C_HUD, 2, touch.l ? 1 : .6);
+
+  // thrust: chevron + flame
+  [cx, cy] = box('t', touch.t);
+  glow(() => { ctx.beginPath();
+    ctx.moveTo(cx - gl*.7, cy + gl*.35); ctx.lineTo(cx, cy - gl*.5); ctx.lineTo(cx + gl*.7, cy + gl*.35);
+    ctx.moveTo(cx - gl*.35, cy + gl*.75); ctx.lineTo(cx, cy + gl*.15); ctx.lineTo(cx + gl*.35, cy + gl*.75);
+    ctx.stroke(); }, touch.t ? C_WARN : C_HUD, 2, touch.t ? 1 : .6);
+
+  // rotate CW
+  [cx, cy] = box('r', touch.r);
+  glow(() => { ctx.beginPath();
+    ctx.moveTo(cx - gl*.5, cy - gl*.5); ctx.lineTo(cx + gl*.5, cy); ctx.lineTo(cx - gl*.5, cy + gl*.5);
+    ctx.stroke(); }, C_HUD, 2, touch.r ? 1 : .6);
+}
+
+/* ---------- artificial horizon with landing bubble ---------- */
+function drawHorizon(){
+  const G = guidance();
+  if (!G) return;
+  const D = DIFF[diff];
+  const R = Math.max(46, Math.min(94, Math.min(cw, ch) * 0.135));
+  const size = Math.max(9, Math.min(12, cw / 68));
+  const cx = Math.max(26, cw * 0.05) + R;
+  const floor = controlsVisible() ? ctrlLayout().y - 30 : ch - 30;
+  const cy = Math.min(ch * 0.68, floor - R - size * 3.2);
+  if (cy - R < 100) return;
+
+  // bezel
+  glow(() => { ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.stroke(); }, C_HUD, 1.1, .45);
+
+  // horizon = the surface beneath you. Level means square to the ground,
+  // so over sloped terrain it stays tilted even with the lander upright.
+  const ta = -G.tilt;
+  const u = [Math.cos(ta), -Math.sin(ta)];          // along the horizon
+  const n = [Math.sin(ta),  Math.cos(ta)];          // perpendicular, screen-down
+  const tiltBad = Math.abs(G.tilt) > D.ang * Math.PI / 180;
+  const hc = tiltBad ? C_WARN : C_HUD;
+  const P = (a, b) => [cx + u[0] * a + n[0] * b, cy + u[1] * a + n[1] * b];
+
+  glow(() => {
+    ctx.beginPath();
+    let p = P(-R * .92, 0); ctx.moveTo(p[0], p[1]);
+    p = P(-R * .18, 0); ctx.lineTo(p[0], p[1]);
+    p = P( R * .18, 0); ctx.moveTo(p[0], p[1]);
+    p = P( R * .92, 0); ctx.lineTo(p[0], p[1]);
+    // ground hatching below the horizon
+    for (let i = -3; i <= 3; i++){
+      if (!i) continue;
+      const a = i * R * .26;
+      const p1 = P(a, R * .10), p2 = P(a - R * .07, R * .26);
+      ctx.moveTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]);
+    }
+    ctx.stroke();
+  }, hc, 1.5, tiltBad ? 1 : .8);
+
+  // fixed lander symbol - the horizon moves against this, not the other way
+  glow(() => {
+    ctx.beginPath();
+    ctx.moveTo(cx - R * .30, cy); ctx.lineTo(cx - R * .12, cy);
+    ctx.moveTo(cx + R * .12, cy); ctx.lineTo(cx + R * .30, cy);
+    ctx.moveTo(cx, cy - R * .09); ctx.lineTo(cx, cy + R * .09);
+    ctx.stroke();
+  }, C_HUD, 1.6, .55);
+
+  // tolerance well - bubble sitting inside means every gate is satisfied
+  glow(() => { ctx.beginPath(); ctx.arc(cx, cy, R * .30, 0, Math.PI * 2); ctx.stroke(); }, C_HUD, 1, .3);
+
+  // the bubble: slides along the horizon for drift, floats off it for sink
+  const K = R * .88, lim = 1.25;
+  const ex = Math.max(-lim, Math.min(lim, G.ex));
+  const ev = Math.max(-lim, Math.min(lim, G.ev));
+  const bp = P(ex * K, ev * K);
+  const off = Math.hypot(ex, ev);
+  const bad = off > 1;
+  const bcol = bad ? C_WARN : C_HUD;
+  glow(() => {
+    ctx.beginPath(); ctx.arc(bp[0], bp[1], 6, 0, Math.PI * 2); ctx.stroke();
+    if (off <= .30){ ctx.beginPath(); ctx.arc(bp[0], bp[1], 2.4, 0, Math.PI * 2); ctx.stroke(); }
+  }, bcol, off <= .30 ? 2.5 : 1.7,
+     bad && Math.floor(performance.now() / 180) % 2 ? .45 : 1);
+
+  // pad bearing
+  const half = (G.p.x1 - G.p.x0) / 2;
+  if (Math.abs(G.dx) > half){
+    const sgn = Math.sign(G.dx), ax = cx + sgn * (R + 13);
+    glow(() => {
+      ctx.beginPath();
+      ctx.moveTo(ax, cy); ctx.lineTo(ax - sgn * 8, cy - 6); ctx.lineTo(ax - sgn * 8, cy + 6); ctx.closePath();
+      ctx.stroke();
+    }, C_HUD, 1.3, .8);
+  }
+
+  vtext('HORIZON', cx, cy - R - size * 2.1, size, C_HUD, 'center', .7);
+  vtext('SLOW', cx, cy - R - size * .6, size * .8, C_HUD, 'center', .4);
+  vtext('FAST', cx, cy + R + size * 1.5, size * .8, C_HUD, 'center', .4);
+  vtext(`PAD \u00D7${G.p.mult}  ${pad(Math.abs(G.dx), 3)} FT ${G.dx < 0 ? '\u25C0' : '\u25B6'}`,
+        cx, cy + R + size * 3, size, C_HUD, 'center', G.onPad ? 1 : .7);
+  if (G.good && state === 'flying')
+    vtext('SOLUTION', cx, cy + R + size * 4.4, size * 1.05, C_HUD, 'center',
+          Math.floor(performance.now() / 350) % 2 ? .55 : 1);
+  else if (G.onPad && state === 'flying')
+    vtext('OVER PAD', cx, cy + R + size * 4.4, size * .95, C_HUD, 'center', .6);
+}
+
+function drawHUD(){
+  const D = DIFF[diff];
+  const top = 30, size = Math.max(12, Math.min(17, cw / 46));
+  const lo = fuel < 120;
+  vtext('SCORE ' + pad(score, 4), 22, top, size, C_HUD);
+  const mm = Math.floor(missionT / 60), ss = Math.floor(missionT % 60);
+  vtext('TIME ' + pad(mm, 2) + ':' + pad(ss, 2), 22, top + size * 1.7, size, C_HUD);
+  const blink = lo && Math.floor(performance.now() / 250) % 2 === 0;
+  vtext('FUEL ' + pad(fuel, 4), 22, top + size * 3.4, size, lo ? C_WARN : C_HUD, 'left', blink ? .35 : 1);
+
+  const R = cw - 22, vy = -ship.vy, vx = ship.vx;
+  vtext('ALTITUDE ' + pad(Math.max(0, altitude()), 4), R, top, size, C_HUD, 'right');
+  vtext('HORIZ SPEED ' + pad(Math.abs(vx), 3) + (vx < 0 ? ' \u25C0' : ' \u25B6'),
+        R, top + size * 1.7, size, Math.abs(vx) <= D.vx ? C_HUD : C_WARN, 'right');
+  vtext('VERT SPEED ' + pad(Math.abs(vy), 3) + (vy > 0 ? ' \u25BC' : ' \u25B2'),
+        R, top + size * 3.4, size, vy <= D.vy ? C_HUD : C_WARN, 'right');
+
+  vtext(D.name, cw / 2, top, size * .85, C_HUD, 'center', .6);
+  if (cam.z > 1.25)
+    vtext('MAGNIFICATION \u00D7' + cam.z.toFixed(1), cw / 2, top + size * 1.6, size * .85, C_HUD, 'center', .7);
+
+  let fy = ch / 2 - 100;
+  for (const f of flashes){ vtext(f.msg, cw / 2, fy, size * 1.3, C_WARN, 'center', Math.min(1, f.t)); fy += 30; }
+
+  if (state === 'landed' && lastLanding){
+    vtext('THE EAGLE HAS LANDED', cw / 2, ch * .3, size * 1.5, C_HUD, 'center');
+    vtext(lastLanding.verdict, cw / 2, ch * .3 + size * 1.8,
+          size * 1.05, lastLanding.q === 1 ? C_HUD : C_WARN, 'center', .95);
+    vtext(`${lastLanding.vy} FT/SEC \u2014 \u00D7${lastLanding.mult} PAD \u2014 ${lastLanding.pts} POINTS`,
+          cw / 2, ch * .3 + size * 3.3, size, C_HUD, 'center', .8);
+  }
+  if (state === 'crashed'){
+    vtext('YOU HAVE DESTROYED THE LANDER', cw / 2, ch * .3, size * 1.4, C_WARN, 'center');
+    vtext('DEBRIS FIELD RECORDED', cw / 2, ch * .3 + size * 1.8, size, C_WARN, 'center', .8);
+  }
+}
+/* ============================================================
+   mission briefing — canvas-rendered, scrollable, no DOM text
+   ============================================================ */
+let briefScroll = 0, briefPrev = 'title', briefCache = null, drag = null;
+
+const BRIEF = [
+  {t:'h1', s:'MISSION BRIEFING'},
+  {t:'p',  s:'You are flying a descent stage over a lunar surface that wraps around on itself \u2014 fly far enough either way and you return to where you started. Gravity pulls you down at all times. Your engine only pushes along the axis the lander is pointing, so attitude and thrust are one control problem, not two.'},
+
+  {t:'h2', s:'HOW A LANDING IS JUDGED'},
+  {t:'p',  s:'Four gates. All four must pass on the frame you touch down. The descent tape on the right shows only the second one.'},
+  {t:'li', s:'PAD \u2014 every foot that touches must be on a marked pad. Pads are the flat stretches with end ticks and a multiplier over them. Touching unmarked ground destroys the lander at any speed, however gently you arrive.'},
+  {t:'li', s:'DESCENT RATE \u2014 at or under the mission limit, marked in amber on the tape.'},
+  {t:'li', s:'LATERAL RATE \u2014 sideways drift at or under the mission limit. There is no gauge for this one. Watch the HORIZ SPEED readout: it turns amber when you are outside.'},
+  {t:'li', s:'ATTITUDE \u2014 tilt within the mission limit. At high magnification a fatal tilt still looks close to upright, so level early.'},
+  {t:'p',  s:'Ahead of all four: if any part of the structure other than the foot pads reaches the ground, the lander is destroyed regardless of speed. This is what catches you on rising slopes.'},
+  {t:'diagram'},
+
+  {t:'h2', s:'THE ARTIFICIAL HORIZON'},
+  {t:'p',  s:'The instrument at lower left is an attitude indicator with a landing bubble. The lander symbol in the middle is fixed; the horizon line and the bubble move against it. Hold the bubble in the well at the centre and the landing succeeds. It goes amber and flashes once you are outside the limits.'},
+  {t:'li', s:'THE HORIZON LINE is the surface beneath you. Level means you are square to the ground, so it stays tilted over sloped terrain even when the lander is upright — that is the instrument telling you the patch below is not landable. Over a pad, which is always flat, level means upright.'},
+  {t:'li', s:'THE BUBBLE rides in the horizon\'s own frame. It slides along the line for drift and floats off the line for sink rate, so when the horizon tilts, so do the bubble\'s axes. Centred on the line is the correct velocity to land.'},
+  {t:'li', s:'OFF THE LINE, up or down, is sink rate against a commanded descent profile, not against the touchdown band. High up the director asks for a brisk descent, because falling is free and holding altitude burns fuel you will need later. The command tightens into the touchdown band as you flare. A caret on the descent tape shows the same commanded figure.'},
+  {t:'li', s:'ALONG THE LINE is not raw drift, it is drift against a commanded closing rate. The director works out how fast you should be moving toward the pad from how far away it is, and shows the difference. Far out it will ask for real sideways speed. As you close, the commanded rate falls to zero, so on top of the pad the dot only centres when the drift does.'},
+  {t:'p',  s:'An arrow on the rim points to the pad the instrument is flying you to — always the nearest — with its multiplier and range underneath. OVER PAD means you are above the marked surface. SOLUTION means all of it is inside tolerance at once: touch down now and it counts.'},
+
+  {t:'h2', s:'THE DESCENT TAPE'},
+  {t:'p',  s:'The vertical scale on the right is your sink rate in feet per second, ticked every two. The needle rides your current rate. Zones, top to bottom:'},
+  {t:'li', s:'Hairline above zero \u2014 you are climbing.'},
+  {t:'li', s:'Thin \u2014 descending, but slower than target. Safe. You are burning fuel to hold there and drift has time to build.'},
+  {t:'li', s:'Heavy bracketed band \u2014 the target window. Full landing score anywhere inside it.'},
+  {t:'li', s:'Medium \u2014 firm arrival. The gear holds, the score falls off.'},
+  {t:'li', s:'Amber \u2014 past the structural limit. The gear collapses.'},
+
+  {t:'h2', s:'MAGNIFICATION'},
+  {t:'p',  s:'The view zooms twice on the way down: four times normal below 260 feet, eleven times below 70. The close view exists so you can judge sink rate by eye against the surface in the last few seconds. It snaps back out if you climb away or crash.'},
+
+  {t:'h2', s:'SCORING'},
+  {t:'p',  s:'Landing score is the pad multiplier times a quality figure. Quality peaks anywhere inside the target band and falls off in both directions \u2014 slower than target scores less, not more. Narrow pads carry the higher multipliers, up to five.'},
+
+  {t:'h2', s:'FUEL'},
+  {t:'p',  s:'Fuel burns in proportion to throttle and never comes back on its own. The game ends when it runs out, not when you crash \u2014 a wreck costs you only the fuel you spent getting there. Every thousand points earns fifty units back. The abort burn is full thrust at triple consumption, for when you have misjudged an approach and need to climb now.'},
+
+  {t:'h2', s:'CONTROLS'},
+  {t:'kv', s:'LEFT / RIGHT or A / D|rotate'},
+  {t:'kv', s:'UP / W / SPACE|thrust'},
+  {t:'kv', s:'E|abort burn'},
+  {t:'kv', s:'M|sound on or off'},
+  {t:'kv', s:'H|this briefing'},
+  {t:'p',  s:'The throttle is analog. It ramps up over about a fifth of a second while held and bleeds off when released, so hover trim is something you fly rather than switch. On a touch screen the three panels at the bottom do the same job and can be held together.'},
+
+  {t:'h2', s:'MISSIONS'},
+  {t:'missions'},
+];
+
+function wrapLines(text, size, maxW){
+  ctx.font = `${size}px "Courier New", monospace`;
+  if ('letterSpacing' in ctx) ctx.letterSpacing = `${Math.max(1, size * .12)}px`;
+  const words = text.split(' '), lines = [];
+  let cur = '';
+  for (const w of words){
+    const t = cur ? cur + ' ' + w : w;
+    if (ctx.measureText(t).width > maxW && cur){ lines.push(cur); cur = w; } else cur = t;
+  }
+  if (cur) lines.push(cur);
+  if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+  return lines;
+}
+const briefMetrics = () => ({
+  M: Math.max(18, cw * 0.07),
+  top: 78,
+  bot: ch - 72,
+  base: Math.max(11, Math.min(16, cw / 52))
+});
+
+function buildBrief(){
+  const { M, base } = briefMetrics();
+  const W = cw - M * 2, ops = [];
+  let y = 0;
+  const push = (text, size, color, alpha, indent = 0, align = 'left') => {
+    for (const ln of wrapLines(text, size, W - indent)){
+      y += size * 1.42;
+      ops.push({ y, x: M + indent, text: ln, size, color, alpha, align });
+    }
+  };
+  for (const item of BRIEF){
+    if (item.t === 'h1'){ y += base * 0.6; push(item.s, base * 1.9, C_HUD, 1); y += base * .5; }
+    else if (item.t === 'h2'){ y += base * 1.5; push(item.s, base * 1.15, C_WARN, .95); y += base * .35; }
+    else if (item.t === 'p'){ push(item.s, base, C_HUD, .85); y += base * .35; }
+    else if (item.t === 'li'){
+      const size = base;
+      const lines = wrapLines(item.s, size, W - base * 1.6);
+      lines.forEach((ln, i) => {
+        y += size * 1.42;
+        if (i === 0) ops.push({ y, x: M, text: '\u2013', size, color: C_HUD, alpha: .6, align: 'left' });
+        ops.push({ y, x: M + base * 1.6, text: ln, size, color: C_HUD, alpha: .85, align: 'left' });
+      });
+      y += base * .3;
+    }
+    else if (item.t === 'kv'){
+      const [k, v] = item.s.split('|');
+      y += base * 1.5;
+      ops.push({ y, x: M, text: k, size: base, color: C_HUD, alpha: 1, align: 'left' });
+      ops.push({ y, x: M + Math.min(230, W * 0.46), text: v, size: base, color: C_HUD, alpha: .7, align: 'left' });
+    }
+    else if (item.t === 'missions'){
+      y += base * .6;
+      for (const d of DIFF){
+        y += base * 1.55;
+        ops.push({ y, x: M, text: d.name, size: base, color: C_WARN, alpha: .95, align: 'left' });
+        ops.push({ y, x: M + Math.min(230, W * 0.46),
+          text: `FUEL ${d.fuel}  GRAV \u00D7${d.g.toFixed(2)}  TGT ${d.tLo}\u2013${d.tHi}  LIM ${d.vy}  DRIFT ${d.vx}  TILT ${d.ang}\u00B0`,
+          size: base * .92, color: C_HUD, alpha: .8, align: 'left' });
+      }
+      y += base * .6;
+    }
+    else if (item.t === 'diagram'){
+      const h = Math.min(190, Math.max(130, ch * 0.26));
+      y += base * .8;
+      ops.push({ y, diagram: h });
+      y += h + base * .6;
+    }
+  }
+  return { w: cw, h: ch, ops, height: y + base * 2 };
+}
+
+function drawLanderDiagram(cx, top, h){
+  const k = h / 30;                       // lander spans -12..11 ft plus label room
+  const P = p => [cx + p[0] * k, top + (11 - p[1]) * k];
+  glow(() => {
+    ctx.beginPath();
+    for (const seg of HULL){
+      const a = P(seg[0]); ctx.moveTo(a[0], a[1]);
+      for (let i = 1; i < seg.length; i++){ const b = P(seg[i]); ctx.lineTo(b[0], b[1]); }
+    }
+    ctx.stroke();
+  }, C_SHIP, 1.4);
+
+  const yFoot = P([0, -12])[1], yBell = P([0, -8])[1];
+  const xl = P([-11.5, 0])[0], xr = P([11.5, 0])[0];
+  // ground line
+  glow(() => { ctx.beginPath(); ctx.moveTo(xl - 26 * k * .3, yFoot); ctx.lineTo(xr + 26 * k * .3, yFoot); ctx.stroke(); },
+    C_TERRAIN, 1.2, .55);
+  // bell clearance callout
+  glow(() => {
+    ctx.beginPath();
+    ctx.moveTo(xr + 10, yBell); ctx.lineTo(xr + 10, yFoot);
+    ctx.moveTo(xr + 6, yBell); ctx.lineTo(xr + 14, yBell);
+    ctx.moveTo(xr + 6, yFoot); ctx.lineTo(xr + 14, yFoot);
+    ctx.stroke();
+  }, C_WARN, 1.1, .9);
+  const s = Math.max(9, Math.min(12, cw / 62));
+  vtext('4 FT BELL CLEARANCE', xr + 20, (yBell + yFoot) / 2 + s * .35, s, C_WARN, 'left', .9);
+  // foot span callout
+  glow(() => {
+    ctx.beginPath();
+    ctx.moveTo(P([-9,0])[0], yFoot + 14); ctx.lineTo(P([9,0])[0], yFoot + 14);
+    ctx.moveTo(P([-9,0])[0], yFoot + 10); ctx.lineTo(P([-9,0])[0], yFoot + 18);
+    ctx.moveTo(P([9,0])[0],  yFoot + 10); ctx.lineTo(P([9,0])[0],  yFoot + 18);
+    ctx.stroke();
+  }, C_HUD, 1.1, .8);
+  vtext('18 FT BETWEEN CONTACT POINTS', cx, yFoot + 18 + s * 1.6, s, C_HUD, 'center', .8);
+  vtext('BOTH MUST BE ON THE PAD', cx, yFoot + 18 + s * 3, s, C_HUD, 'center', .6);
+}
+
+function briefMaxScroll(){
+  const { top, bot } = briefMetrics();
+  return Math.max(0, (briefCache ? briefCache.height : 0) - (bot - top));
+}
+function openBrief(){
+  if (state === 'briefing') return;
+  briefPrev = (state === 'gameover') ? 'title' : state;
+  state = 'briefing'; briefScroll = 0; briefCache = null;
+}
+function closeBrief(){ state = briefPrev || 'title'; }
+
+function drawBriefing(){
+  if (!briefCache || briefCache.w !== cw || briefCache.h !== ch) briefCache = buildBrief();
+  const { M, top, bot, base } = briefMetrics();
+  briefScroll = Math.max(0, Math.min(briefMaxScroll(), briefScroll));
+
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, top, cw, bot - top); ctx.clip();
+  for (const op of briefCache.ops){
+    const y = op.y - briefScroll + top;
+    if (y < top - 60 || y > bot + 200) continue;
+    if (op.diagram) drawLanderDiagram(cw / 2, y, op.diagram);
+    else vtext(op.text, op.x, y, op.size, op.color, op.align, op.alpha);
+  }
+  ctx.restore();
+
+  // fixed chrome
+  glow(() => { ctx.beginPath(); ctx.moveTo(M, top - 14); ctx.lineTo(cw - M, top - 14); ctx.stroke(); }, C_HUD, 1, .35);
+  glow(() => { ctx.beginPath(); ctx.moveTo(M, bot + 12); ctx.lineTo(cw - M, bot + 12); ctx.stroke(); }, C_HUD, 1, .35);
+  drawBtnBox(backRect(), 'BACK', false);
+
+  const max = briefMaxScroll();
+  if (max > 0){
+    const tx = cw - 10, h = bot - top, th = Math.max(30, h * h / (h + max));
+    const ty = top + (briefScroll / max) * (h - th);
+    glow(() => { ctx.beginPath(); ctx.moveTo(tx, top); ctx.lineTo(tx, bot); ctx.stroke(); }, C_HUD, 1, .2);
+    glow(() => { ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(tx, ty + th); ctx.stroke(); }, C_HUD, 2, .8);
+    if (briefScroll < max - 4)
+      vtext(showTouch ? 'SWIPE UP FOR MORE' : 'SCROLL FOR MORE', cw / 2, bot + base * 2.4,
+            base * .9, C_HUD, 'center', Math.floor(performance.now() / 600) % 2 ? .3 : .75);
+  }
+}
+
+/* ---------- small canvas button boxes ---------- */
+function drawBtnBox(b, label, active){
+  const r = 5;
+  glow(() => {
+    ctx.beginPath();
+    ctx.moveTo(b.x + r, b.y);
+    ctx.lineTo(b.x + b.w - r, b.y);        ctx.quadraticCurveTo(b.x + b.w, b.y, b.x + b.w, b.y + r);
+    ctx.lineTo(b.x + b.w, b.y + b.h - r);  ctx.quadraticCurveTo(b.x + b.w, b.y + b.h, b.x + b.w - r, b.y + b.h);
+    ctx.lineTo(b.x + r, b.y + b.h);        ctx.quadraticCurveTo(b.x, b.y + b.h, b.x, b.y + b.h - r);
+    ctx.lineTo(b.x, b.y + r);              ctx.quadraticCurveTo(b.x, b.y, b.x + r, b.y);
+    ctx.stroke();
+  }, C_HUD, active ? 2 : 1.1, active ? 1 : .5);
+  const s = Math.max(11, Math.min(15, b.h * .32));
+  vtext(label, b.x + b.w / 2, b.y + b.h / 2 + s * .36, s, C_HUD, 'center', active ? 1 : .8);
+}
+const inRect = (x, y, b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+function backRect(){
+  const w = Math.min(120, cw * 0.3), h = 40;
+  return { x: cw / 2 - w / 2, y: ch - h - 16, w, h };
+}
+function briefRect(){
+  const w = Math.min(260, cw * 0.62), h = 44;
+  return { x: cw / 2 - w / 2, y: ch * 0.78, w, h };
+}
+
+function drawTitle(){
+  const big = Math.max(30, Math.min(74, cw / 12));
+  vtext('LUNAR LANDER', cw / 2, ch * .28, big, C_HUD, 'center');
+  vtext('SELECT MISSION', cw / 2, ch * .28 + big * .8, big * .28, C_HUD, 'center', .8);
+  const s = Math.max(11, Math.min(18, cw / 44));
+  let y = ch * .46;
+  DIFF.forEach((d, i) => {
+    vtext(`${i + 1}  ${d.name.padEnd(9)} FUEL ${d.fuel}  GRAVITY \u00D7${d.g.toFixed(2)}  TARGET ${d.tLo}\u2013${d.tHi}  LIMIT ${d.vy}`,
+          cw / 2, y, s, C_HUD, 'center', .95);
+    y += s * 1.9;
+  });
+  y += s * .8;
+  vtext('\u2190 \u2192 ROTATE   \u2191 / SPACE THRUST   E ABORT   M SOUND   H BRIEFING',
+        cw / 2, y, s * .82, C_HUD, 'center', .55);
+  vtext('FLY THE NEEDLE INTO THE TARGET BAND. TOO SLOW WASTES FUEL, TOO FAST BREAKS GEAR.',
+        cw / 2, y + s * 1.6, s * .82, C_HUD, 'center', .55);
+  drawBtnBox(briefRect(), 'MISSION BRIEFING', false);
+  vtext(showTouch ? 'TAP ANYWHERE ELSE TO BEGIN' : 'PRESS 1\u20134 OR CLICK TO BEGIN',
+        cw / 2, ch * .94, s, C_WARN, 'center',
+        Math.floor(performance.now() / 500) % 2 ? .35 : 1);
+}
+function drawGameOver(){
+  const big = Math.max(26, Math.min(56, cw / 15));
+  vtext('OUT OF FUEL', cw / 2, ch * .38, big, C_WARN, 'center');
+  vtext('FINAL SCORE ' + pad(score, 4), cw / 2, ch * .38 + big * .95, big * .55, C_HUD, 'center');
+  vtext(showTouch ? 'TAP FOR MISSION SELECT' : 'PRESS R FOR MISSION SELECT',
+        cw / 2, ch * .72, Math.max(12, cw / 50), C_HUD, 'center', .7);
+}
+
+/* ============================================================
+   main loop
+   ============================================================ */
+let prev = performance.now();
+function frame(now){
+  let dt = (now - prev) / 1000; prev = now;
+  dt = Math.min(dt, 1 / 20);
+  update(dt);
+
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = state === 'briefing' ? '#04060a' : 'rgba(4,6,10,0.38)';
+  ctx.fillRect(0, 0, cw, ch);
+
+  ctx.save();
+  if (shake > 0){ const k = shake * 9; ctx.translate((Math.random()-.5)*k, (Math.random()-.5)*k); }
+  if (state === 'briefing') drawBriefing();
+  else if (state === 'title') drawTitle();
+  else if (state === 'gameover') drawGameOver();
+  else { drawTerrain(); drawParticles(); drawShip(); drawHUD(); drawRateMeter(); drawHorizon(); }
+  ctx.restore();
+  if (controlsVisible()) drawControls();
+  requestAnimationFrame(frame);
+}
+
+/* ============================================================
+   audio
+   ============================================================ */
+const sfx = {
+  ac:null, on:true, noise:null, thrGain:null,
+  unlock(){
+    if (this.ac){ if (this.ac.state === 'suspended') this.ac.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    this.ac = new AC();
+    const len = this.ac.sampleRate * 2;
+    this.noise = this.ac.createBuffer(1, len, this.ac.sampleRate);
+    const d = this.noise.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    const src = this.ac.createBufferSource(); src.buffer = this.noise; src.loop = true;
+    const lp = this.ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 620;
+    const g = this.ac.createGain(); g.gain.value = 0;
+    src.connect(lp).connect(g).connect(this.ac.destination); src.start();
+    this.thrGain = g;
+  },
+  toggle(){ this.on = !this.on; },
+  tick(){
+    if (!this.thrGain) return;
+    const want = (this.on && state === 'flying' && fuel > 0) ? ship.thr * 0.22 : 0;
+    this.thrGain.gain.setTargetAtTime(want, this.ac.currentTime, 0.04);
+  },
+  beep(f, dur, type = 'square'){
+    if (!this.ac || !this.on) return;
+    const o = this.ac.createOscillator(), g = this.ac.createGain();
+    o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(0.001, this.ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.16, this.ac.currentTime + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.001, this.ac.currentTime + dur);
+    o.connect(g).connect(this.ac.destination); o.start(); o.stop(this.ac.currentTime + dur + 0.02);
+  },
+  landed(){ this.beep(523,.1); setTimeout(()=>this.beep(659,.1),110); setTimeout(()=>this.beep(784,.22),220); },
+  explode(){
+    if (!this.ac || !this.on) return;
+    const s = this.ac.createBufferSource(); s.buffer = this.noise;
+    const f = this.ac.createBiquadFilter(); f.type = 'lowpass';
+    f.frequency.setValueAtTime(1800, this.ac.currentTime);
+    f.frequency.exponentialRampToValueAtTime(90, this.ac.currentTime + 1.1);
+    const g = this.ac.createGain();
+    g.gain.setValueAtTime(0.45, this.ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, this.ac.currentTime + 1.2);
+    s.connect(f).connect(g).connect(this.ac.destination); s.start(); s.stop(this.ac.currentTime + 1.25);
+  }
+};
+setInterval(() => sfx.tick(), 60);
+
+generateTerrain(); newShip(); state = 'title';
+resize(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
